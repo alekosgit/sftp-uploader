@@ -2,7 +2,8 @@
 // - Picks up files from a local folder (file mask) and uploads them to an SFTP server.
 // - Built-in scheduler (every N minutes, or daily at set times on chosen weekdays).
 // - All settings (host, port, username, password, ...) are stored encrypted with Windows DPAPI
-//   in %APPDATA%\SftpUploader\settings.dat (readable only by the same Windows user).
+//   in %APPDATA%\SftpUploader\settings.dat (readable only by the same Windows user), or, when
+//   "Share these settings" is ticked, in %ProgramData%\SftpUploader\settings.dat (all users of this PC).
 // - Command line:
 //     SftpUploader.exe              open the window
 //     SftpUploader.exe --minimized  start hidden in the system tray (used by "Start with Windows")
@@ -15,7 +16,9 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -92,15 +95,32 @@ internal static class SettingsStore
 {
     public static readonly string AppDir =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SftpUploader");
-    public static readonly string FilePath = Path.Combine(AppDir, "settings.dat");
+    public static readonly string SharedDir =
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "SftpUploader");
+    private static readonly string UserPath = Path.Combine(AppDir, "settings.dat");
+    private static readonly string SharedPath = Path.Combine(SharedDir, "settings.dat");
+
+    // Shared settings, when present, take priority over any personal ones.
+    public static bool IsShared => File.Exists(SharedPath);
+    public static string ActiveDir => IsShared ? SharedDir : AppDir;
+    private static string ActivePath => IsShared ? SharedPath : UserPath;
+
+    // Changes whenever the active settings file is replaced, including by another user.
+    public static string Stamp()
+    {
+        string p = ActivePath;
+        return p + "|" + File.GetLastWriteTimeUtc(p).Ticks;
+    }
 
     // Extra entropy so other DPAPI-using apps of the same user can't trivially decrypt this blob.
     private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("SftpUploader|settings|v1|7f3c9a1e");
 
     public static AppSettings Load()
     {
-        if (!File.Exists(FilePath)) return new AppSettings();
-        byte[] cipher = File.ReadAllBytes(FilePath);
+        string path = ActivePath;
+        if (!File.Exists(path)) return new AppSettings();
+        byte[] cipher = File.ReadAllBytes(path);
+        // DPAPI records the scope in the data itself, so this also opens machine-scope (shared) files.
         byte[] plain = ProtectedData.Unprotect(cipher, Entropy, DataProtectionScope.CurrentUser);
         try
         {
@@ -111,18 +131,43 @@ internal static class SettingsStore
         finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
-    public static void Save(AppSettings s)
+    public static void Save(AppSettings s) => Save(s, IsShared);
+
+    public static void Save(AppSettings s, bool shared)
     {
-        Directory.CreateDirectory(AppDir);
+        if (shared) CreateSharedDir(); else Directory.CreateDirectory(AppDir);
+        string path = shared ? SharedPath : UserPath;
         byte[] plain = JsonSerializer.SerializeToUtf8Bytes(s);
         try
         {
-            byte[] cipher = ProtectedData.Protect(plain, Entropy, DataProtectionScope.CurrentUser);
-            string tmp = FilePath + ".tmp";
+            byte[] cipher = ProtectedData.Protect(plain, Entropy,
+                shared ? DataProtectionScope.LocalMachine : DataProtectionScope.CurrentUser);
+            string tmp = path + ".tmp";
             File.WriteAllBytes(tmp, cipher);
-            File.Move(tmp, FilePath, overwrite: true);
+            File.Move(tmp, path, overwrite: true);
         }
         finally { CryptographicOperations.ZeroMemory(plain); }
+
+        // Keep only one copy, so an old password is not left behind in the other location.
+        string other = shared ? UserPath : SharedPath;
+        if (File.Exists(other)) File.Delete(other);
+    }
+
+    // By default other users can only read what one user creates in ProgramData,
+    // so give local users modify rights on this folder (admins and SYSTEM get full control).
+    private static void CreateSharedDir()
+    {
+        if (Directory.Exists(SharedDir)) return;
+        var acl = new DirectorySecurity();
+        acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        void Allow(WellKnownSidType who, FileSystemRights rights) =>
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(who, null), rights,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+        Allow(WellKnownSidType.LocalSystemSid, FileSystemRights.FullControl);
+        Allow(WellKnownSidType.BuiltinAdministratorsSid, FileSystemRights.FullControl);
+        Allow(WellKnownSidType.BuiltinUsersSid, FileSystemRights.Modify);
+        new DirectoryInfo(SharedDir).Create(acl);
     }
 }
 
@@ -130,7 +175,7 @@ internal static class SettingsStore
 internal static class Log
 {
     private static readonly object Gate = new();
-    public static readonly string LogDir = Path.Combine(SettingsStore.AppDir, "logs");
+    public static string LogDir => Path.Combine(SettingsStore.ActiveDir, "logs");
     public static event Action<string>? LineWritten;
 
     public static void Write(string message)
@@ -256,7 +301,11 @@ internal static class Uploader
         bool owns = false;
         try
         {
-            try { m = new Mutex(false, @"Global\SftpUploader.Upload"); }
+            // Openable by every user, so two signed-in users sharing settings also wait for each other.
+            var acl = new MutexSecurity();
+            acl.AddAccessRule(new MutexAccessRule(new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                MutexRights.FullControl, AccessControlType.Allow));
+            try { m = MutexAcl.Create(false, @"Global\SftpUploader.Upload", out _, acl); }
             catch { m = new Mutex(false, @"Local\SftpUploader.Upload"); }
             try { owns = m.WaitOne(0); } catch (AbandonedMutexException) { owns = true; }
             if (!owns)
@@ -488,6 +537,7 @@ internal sealed class MainForm : Form
     private readonly bool _startMinimized;
     private bool _exiting, _busy, _loading, _balloonShown;
     private DateTime? _nextRun;
+    private string _stamp = "";
 
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 10_000 };
     private readonly NotifyIcon _tray = new();
@@ -520,6 +570,8 @@ internal sealed class MainForm : Form
     private readonly Label lblNext = new() { AutoSize = true, ForeColor = Color.DarkGreen };
     private readonly CheckBox chkStartup = new() { Text = "Start with Windows (in tray)", AutoSize = true };
 
+    private readonly CheckBox chkShared = new() { Text = "Share these settings with all users of this PC", AutoSize = true };
+
     // Actions / output
     private readonly Button btnSave = new() { Text = "Save settings", AutoSize = true };
     private readonly Button btnTest = new() { Text = "Test connection", AutoSize = true };
@@ -538,8 +590,8 @@ internal sealed class MainForm : Form
         Text = "SFTP Uploader";
         Icon = SystemIcons.Application;
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(720, 760);
-        Size = new Size(780, 860);
+        MinimumSize = new Size(720, 790);
+        Size = new Size(780, 890);
         Font = new Font("Segoe UI", 9f);
 
         BuildUi();
@@ -551,6 +603,8 @@ internal sealed class MainForm : Form
                             ex.Message + "\n\nStarting with empty settings.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             _settings = new AppSettings();
         }
+        _settings.StartWithWindows = StartsWithWindows();
+        _stamp = SettingsStore.Stamp();
         LoadIntoUi(_settings);
 
         Log.LineWritten += OnLogLine;
@@ -642,6 +696,7 @@ internal sealed class MainForm : Form
         sch.Controls.Add(daysFlow, 0, 3); sch.SetColumnSpan(daysFlow, 2);
         sch.Controls.Add(lblNext, 0, 4); sch.SetColumnSpan(lblNext, 2);
         sch.Controls.Add(chkStartup, 0, 5); sch.SetColumnSpan(chkStartup, 2);
+        sch.Controls.Add(chkShared, 0, 6); sch.SetColumnSpan(chkShared, 2);
 
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(0, 4, 0, 4) };
         buttons.Controls.AddRange(new Control[] { btnSave, btnTest, btnUpload, btnLogs });
@@ -654,7 +709,7 @@ internal sealed class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.Controls.Add(Group("SFTP server", conn), 0, 0);
         root.Controls.Add(Group("Files to upload", src), 0, 1);
-        root.Controls.Add(Group("Schedule", sch), 0, 2);
+        root.Controls.Add(Group("Schedule and options", sch), 0, 2);
         root.Controls.Add(buttons, 0, 3);
         root.Controls.Add(Group("Activity log", txtLog), 0, 4);
 
@@ -726,6 +781,7 @@ internal sealed class MainForm : Form
         txtTimes.Text = s.DailyTimes;
         for (int i = 0; i < 7; i++) chkDays[i].Checked = s.Days[i];
         chkStartup.Checked = s.StartWithWindows;
+        chkShared.Checked = SettingsStore.IsShared;
         _loading = false;
         UpdateScheduleEnabled();
     }
@@ -775,15 +831,31 @@ internal sealed class MainForm : Form
                 return false;
         }
 
+        bool shared = chkShared.Checked;
+        if (shared != SettingsStore.IsShared)
+        {
+            string question = shared
+                ? "Share these settings with everyone who uses this PC?\n\n" +
+                  "All Windows users on this PC will be able to use and change them, and could recover the SFTP password. " +
+                  "The local folder must also be one that every user can open."
+                : "Stop sharing these settings?\n\nThey will become private to your Windows account. " +
+                  "Other users of this PC will no longer have them.";
+            if (MessageBox.Show(question, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                return false;
+        }
+
         try
         {
-            SettingsStore.Save(s);
+            SettingsStore.Save(s, shared);
+            _stamp = SettingsStore.Stamp();
             _settings = s;
             ApplyStartWithWindows(s.StartWithWindows);
             Reschedule();
             lblStatus.Text = "Settings saved (encrypted).";
             if (showMessage)
-                MessageBox.Show("Settings saved (encrypted for your Windows user account).", Text,
+                MessageBox.Show(shared
+                        ? "Settings saved (encrypted, shared with all users of this PC)."
+                        : "Settings saved (encrypted for your Windows user account).", Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             return true;
         }
@@ -792,6 +864,34 @@ internal sealed class MainForm : Form
             MessageBox.Show("Could not save settings: " + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return false;
         }
+    }
+
+    // Picks up changes another user (or a --run) made to the settings file.
+    private void RefreshFromDisk()
+    {
+        try
+        {
+            string stamp = SettingsStore.Stamp();
+            if (stamp == _stamp) return;
+            var fresh = SettingsStore.Load();
+            fresh.StartWithWindows = StartsWithWindows();
+            bool unsavedEdits = JsonSerializer.Serialize(ReadFromUi()) != JsonSerializer.Serialize(_settings);
+            _stamp = stamp;
+            _settings = fresh;
+            if (!unsavedEdits) LoadIntoUi(fresh);
+            Reschedule();
+            lblStatus.Text = unsavedEdits
+                ? "Settings were changed elsewhere. Saving now will replace them with what is shown here."
+                : "Settings were changed elsewhere and have been reloaded.";
+        }
+        catch (Exception ex) { lblStatus.Text = "Could not reload settings: " + ex.Message; }
+    }
+
+    // This option is per Windows user, even when the settings are shared.
+    private static bool StartsWithWindows()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
+        return key?.GetValue("SftpUploader") != null;
     }
 
     private static void ApplyStartWithWindows(bool enable)
@@ -823,7 +923,9 @@ internal sealed class MainForm : Form
 
     private async Task OnTimerAsync()
     {
-        if (_nextRun is null || DateTime.Now < _nextRun || _busy) return;
+        if (_busy) return;
+        RefreshFromDisk();
+        if (_nextRun is null || DateTime.Now < _nextRun) return;
         _nextRun = Scheduler.NextRun(_settings, DateTime.Now);
         UpdateNextLabel();
         Log.Write("=== Scheduled upload ===");
@@ -834,6 +936,7 @@ internal sealed class MainForm : Form
     private async Task UploadNowAsync()
     {
         if (_busy) return;
+        RefreshFromDisk();
         Log.Write("=== Manual upload ===");
         await RunUploadAsync();
     }
@@ -847,7 +950,7 @@ internal sealed class MainForm : Form
         try
         {
             var r = await Task.Run(() => Uploader.Run(s, Log.Write));
-            RememberFingerprint(r);
+            RememberFingerprint(r, s);
             lblStatus.Text = $"{DateTime.Now:HH:mm} - {r.Summary}";
             if (!r.Success && !Visible)
                 _tray.ShowBalloonTip(5000, "SFTP upload problem", r.Summary, ToolTipIcon.Error);
@@ -881,12 +984,14 @@ internal sealed class MainForm : Form
         }
     }
 
-    private void RememberFingerprint(UploadResult r)
+    private void RememberFingerprint(UploadResult r, AppSettings used)
     {
         if (r.LearnedFingerprint == null) return;
+        RefreshFromDisk();
+        if (_settings.Host != used.Host || _settings.Port != used.Port) return; // server changed meanwhile
         _settings.HostKeyFingerprint = r.LearnedFingerprint;
         txtFingerprint.Text = r.LearnedFingerprint;
-        try { SettingsStore.Save(_settings); } catch (Exception ex) { Log.Write("Could not save host key: " + ex.Message); }
+        try { SettingsStore.Save(_settings); _stamp = SettingsStore.Stamp(); } catch (Exception ex) { Log.Write("Could not save host key: " + ex.Message); }
     }
 
     private void SetButtons(bool enabled) =>
